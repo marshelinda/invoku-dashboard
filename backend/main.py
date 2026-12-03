@@ -85,3 +85,12 @@ def delete_barang(barang_id: int):
         status_code=404,
         detail=f"Barang dengan ID {barang_id} tidak ditemukan"
     )
+    
+# Update CORS di backend/main.py
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)

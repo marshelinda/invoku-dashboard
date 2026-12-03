@@ -2,7 +2,9 @@
 import { ref, computed, onMounted } from 'vue'
 
 // Endpoint backend
-const API_BASE = 'http://127.0.0.1:8000/barang'
+const API_BASE = import.meta.env.DEV
+  ? 'http://127.0.0.1:8000/barang'
+  : '/api/barang'
 
 // Navigation & UI States
 const activeTab = ref('dashboard') // 'dashboard' | 'inventory' | 'categories' | 'locations'
