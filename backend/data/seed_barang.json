@@ -1,4 +1,3 @@
-
 [
   {"id": 1, "nama": "Laptop ASUS VivoBook", "kategori": "Elektronik", "jumlah_stok": 15, "lokasi_gudang": "Rak A1"},
   {"id": 2, "nama": "Laptop Lenovo IdeaPad", "kategori": "Elektronik", "jumlah_stok": 8, "lokasi_gudang": "Rak A1"},
@@ -31,8 +30,8 @@
   {"id": 29, "nama": "Adaptor WiFi USB", "kategori": "Jaringan", "jumlah_stok": 7, "lokasi_gudang": "Rak G2"},
   {"id": 30, "nama": "Proyektor Epson", "kategori": "Elektronik", "jumlah_stok": 2, "lokasi_gudang": "Rak A4"},
   {"id": 31, "nama": "Speaker Bluetooth", "kategori": "Elektronik", "jumlah_stok": 19, "lokasi_gudang": "Rak A4"},
-  {"id": 32, "nama": "Kursi Kantor", "kategori": "Furnitur", "jumlah_stok": 12, "lokasi_gudang": "Area H1"},
-  {"id": 33, "nama": "Meja Kerja", "kategori": "Furnitur", "jumlah_stok": 6, "lokasi_gudang": "Area H1"},
-  {"id": 34, "nama": "Lampu Meja LED", "kategori": "Furnitur", "jumlah_stok": 10, "lokasi_gudang": "Area H2"},
+  {"id": 32, "nama": "Kursi Kantor", "kategori": "Furnitur", "jumlah_stok": 12, "lokasi_gudang": "Rak H1"},
+  {"id": 33, "nama": "Meja Kerja", "kategori": "Furnitur", "jumlah_stok": 6, "lokasi_gudang": "Rak H1"},
+  {"id": 34, "nama": "Lampu Meja LED", "kategori": "Furnitur", "jumlah_stok": 10, "lokasi_gudang": "Rak H2"},
   {"id": 35, "nama": "Kalkulator Casio", "kategori": "Alat Tulis", "jumlah_stok": 17, "lokasi_gudang": "Rak F3"}
 ]
