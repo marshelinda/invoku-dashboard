@@ -2,7 +2,6 @@ fastapi
 pydantic
 uvicorn
 sqlalchemy
-psycopg2-binary
 email-validator
 python-dotenv
 python-jose[cryptography]

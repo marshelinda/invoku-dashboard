@@ -2,9 +2,10 @@ fastapi==0.165.0
 uvicorn[standard]==0.55.0
 sqlalchemy
 psycopg2-binary
+psycopg-binary
+psycopg
 pydantic
 email-validator
 python-dotenv
 python-jose[cryptography]
 passlib[bcrypt]
-psycopg[binary]
