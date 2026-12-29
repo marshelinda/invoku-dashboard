@@ -3,8 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from core.config import settings
 from core.database import engine, Base
-from models import user, category, product, transaction  # noqa: F401
-from controllers import auth, categories, products, transactions, dashboard
+from models import user, category, product, transaction, request  # noqa: F401
+from controllers import auth, categories, products, transactions, dashboard, requests
 
 # Pastikan semua tabel sudah terbuat di PostgreSQL saat server start
 Base.metadata.create_all(bind=engine)
@@ -28,6 +28,7 @@ app.include_router(categories.router)
 app.include_router(products.router)
 app.include_router(transactions.router)
 app.include_router(dashboard.router)
+app.include_router(requests.router)
 
 
 @app.get("/")

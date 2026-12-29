@@ -43,6 +43,7 @@ const isAuthenticated = computed(() => Boolean(token.value && user.value))
 const isAdmin = computed(() => user.value?.role === 'admin')
 const loginLoading = ref(false)
 const loginError = ref('')
+const loginSuccess = ref('')
 
 // Navigation
 const activePage = ref('dashboard')
@@ -144,8 +145,8 @@ const reportTransactions = computed(() => {
   })
 })
 
-// Requests (Shared state User <-> Admin)
-const userRequests = ref(JSON.parse(localStorage.getItem('invoku_requests') || '[]'))
+// Requests (Synced from PostgreSQL via /api/requests/)
+const userRequests = ref([])
 const requestFilter = ref('All')
 const requestSearch = ref('')
 const selectedRequest = ref(null)
@@ -158,13 +159,9 @@ const showRejectBox = ref(false)
 const adminReqError = ref('')
 const adminReqLoading = ref(false)
 
-function persistRequests() {
-  localStorage.setItem('invoku_requests', JSON.stringify(userRequests.value))
-}
-
 const myRequests = computed(() => {
   const currentUsername = user.value?.username || ''
-  return userRequests.value.filter((r) => r.user === currentUsername)
+  return userRequests.value.filter((r) => r.user === currentUsername || r.user_id === user.value?.id)
 })
 
 const filteredMyRequests = computed(() => {
@@ -381,7 +378,10 @@ function goPage(id) {
   if (id === 'inventory' || id === 'catalog') fetchProducts(1)
   if (id === 'categories') fetchCategoryStats()
   if (id === 'stock' || id === 'history') fetchTransactions(1)
-  if (id === 'requests' && isAdmin.value) fetchAllProducts()
+  if (id === 'requests') {
+    fetchRequests()
+    if (isAdmin.value) fetchAllProducts()
+  }
   if (id === 'reports') Promise.all([fetchAllProducts(), fetchTransactions(1), fetchDashboard()])
 }
 function openInventoryWithCategory(categoryId) {
@@ -412,6 +412,7 @@ function handleGlobalSearch() {
 // Auth
 async function handleLogin(credentials) {
   loginError.value = ''
+  loginSuccess.value = ''
   loginLoading.value = true
   try {
     const { data } = await api.post('/api/auth/login', credentials)
@@ -427,6 +428,32 @@ async function handleLogin(credentials) {
     loginLoading.value = false
   }
 }
+
+async function handleRegister(payload) {
+  loginError.value = ''
+  loginSuccess.value = ''
+  loginLoading.value = true
+  try {
+    await api.post('/api/auth/register', payload)
+    // Auto login setelah register berhasil
+    const { data } = await api.post('/api/auth/login', {
+      email: payload.email,
+      password: payload.password,
+    })
+    token.value = data.access_token
+    user.value = data.user
+    localStorage.setItem('invoku_token', data.access_token)
+    localStorage.setItem('invoku_user', JSON.stringify(data.user))
+    activePage.value = 'dashboard'
+    await loadAllData()
+    showToast('Account created and signed in!')
+  } catch (err) {
+    loginError.value = err.response?.data?.detail || 'Registration failed.'
+  } finally {
+    loginLoading.value = false
+  }
+}
+
 function handleSaveProfile(updated) {
   user.value = { ...user.value, ...updated }
   localStorage.setItem('invoku_user', JSON.stringify(user.value))
@@ -437,6 +464,7 @@ function confirmLogout() {
   showProfileModal.value = false
   token.value = ''
   user.value = null
+  userRequests.value = []
   localStorage.removeItem('invoku_token')
   localStorage.removeItem('invoku_user')
 }
@@ -487,6 +515,14 @@ async function fetchTransactions(page = 1) {
   transactions.value = data.items || []
   txMeta.value = { total: data.total, page: data.page, limit: data.limit, total_pages: data.total_pages }
 }
+async function fetchRequests() {
+  try {
+    const { data } = await api.get('/api/requests/')
+    userRequests.value = data || []
+  } catch (err) {
+    console.error('Failed to fetch requests:', err)
+  }
+}
 async function loadAllData() {
   await Promise.all([
     fetchDashboard(),
@@ -497,6 +533,7 @@ async function loadAllData() {
     fetchProducts(1),
     fetchTransactions(1),
     fetchMovement(),
+    fetchRequests(),
   ])
 }
 
@@ -687,148 +724,109 @@ function handleExportReport() {
   showToast(`Exported invoku-${reportType.value}-report.csv`)
 }
 
-// Admin Request Actions
+// Admin Request Actions (Backend API)
 function openAdminRequestDetail(req, openReject = false) {
   selectedAdminRequest.value = req
   rejectReason.value = ''
   showRejectBox.value = openReject
   adminReqError.value = ''
 }
-function approveAdminRequest(req) {
+async function approveAdminRequest(req) {
   adminReqError.value = ''
   if (!req || req.status !== 'Pending') return
-  const available = getAvailableStockForRequest(req)
-  if (req.quantity > available) {
-    adminReqError.value = `Cannot approve: Requested quantity (${req.quantity}) exceeds available stock (${available}).`
+  adminReqLoading.value = true
+  try {
+    const { data: updated } = await api.post(`/api/requests/${req.id}/approve`)
+    selectedAdminRequest.value = updated
+    pushNotif(`Request ${req.id} approved. Proceed to fulfillment when ready.`, 'Just now', { page: 'requests', requestId: req.id })
+    showToast(`Request ${req.id} approved. Stock is not deducted until fulfilled.`)
+    await fetchRequests()
+  } catch (err) {
+    adminReqError.value = err.response?.data?.detail || 'Failed to approve request.'
     showToast(adminReqError.value, 'error')
-    return
+  } finally {
+    adminReqLoading.value = false
   }
-  const idx = userRequests.value.findIndex((r) => r.id === req.id)
-  if (idx === -1) return
-  const updated = {
-    ...userRequests.value[idx],
-    status: 'Approved',
-    history: [
-      ...(userRequests.value[idx].history || []),
-      { status: 'Approved', date: new Date().toISOString().slice(0, 10), note: `Approved by Admin (${user.value?.username || 'admin'}). Ready for stock fulfillment.` },
-    ],
-  }
-  userRequests.value[idx] = updated
-  persistRequests()
-  selectedAdminRequest.value = updated
-  pushNotif(`Request ${req.id} approved. Proceed to fulfillment when ready.`, 'Just now', { page: 'requests', requestId: req.id })
-  showToast(`Request ${req.id} approved. Stock is not deducted until fulfilled.`)
 }
-function confirmRejectAdminRequest(req) {
+async function confirmRejectAdminRequest(req) {
   adminReqError.value = ''
   if (!req || req.status !== 'Pending') return
   if (!rejectReason.value.trim()) { adminReqError.value = 'Rejection reason is required.'; return }
-  const idx = userRequests.value.findIndex((r) => r.id === req.id)
-  if (idx === -1) return
-  const updated = {
-    ...userRequests.value[idx],
-    status: 'Rejected',
-    rejection_reason: rejectReason.value.trim(),
-    history: [
-      ...(userRequests.value[idx].history || []),
-      { status: 'Rejected', date: new Date().toISOString().slice(0, 10), note: `Rejected by Admin: ${rejectReason.value.trim()}` },
-    ],
+  adminReqLoading.value = true
+  try {
+    const { data: updated } = await api.post(`/api/requests/${req.id}/reject`, {
+      reason: rejectReason.value.trim(),
+    })
+    selectedAdminRequest.value = updated
+    showRejectBox.value = false
+    rejectReason.value = ''
+    pushNotif(`Request ${req.id} was rejected.`, 'Just now', { page: 'requests', requestId: req.id })
+    showToast(`Request ${req.id} rejected.`)
+    await fetchRequests()
+  } catch (err) {
+    adminReqError.value = err.response?.data?.detail || 'Failed to reject request.'
+    showToast(adminReqError.value, 'error')
+  } finally {
+    adminReqLoading.value = false
   }
-  userRequests.value[idx] = updated
-  persistRequests()
-  selectedAdminRequest.value = updated
-  showRejectBox.value = false
-  rejectReason.value = ''
-  pushNotif(`Request ${req.id} was rejected.`, 'Just now', { page: 'requests', requestId: req.id })
-  showToast(`Request ${req.id} rejected.`)
 }
 async function fulfillAdminRequest(req) {
   adminReqError.value = ''
   if (!req || req.status !== 'Approved') return
   if (req.fulfilled_tx_id) { adminReqError.value = 'This request has already been fulfilled.'; return }
-  const prod = allProducts.value.find((p) => p.id === req.product_id || p.sku === req.sku)
-  if (!prod) { adminReqError.value = 'Product not found in current inventory.'; return }
-  if (req.quantity > prod.stock) {
-    adminReqError.value = `Cannot fulfill: Requested quantity (${req.quantity}) exceeds available stock (${prod.stock}).`
-    return
-  }
   adminReqLoading.value = true
   try {
-    const { data: tx } = await api.post('/api/transactions/', {
-      product_id: prod.id,
-      type: 'OUT',
-      quantity: Number(req.quantity),
-      note: `Fulfilled request ${req.id} for ${req.user}`,
-    })
-    const idx = userRequests.value.findIndex((r) => r.id === req.id)
-    if (idx !== -1) {
-      const updated = {
-        ...userRequests.value[idx],
-        status: 'Completed',
-        fulfilled_tx_id: tx?.id || `TRX-${Date.now()}`,
-        history: [
-          ...(userRequests.value[idx].history || []),
-          { status: 'Completed', date: new Date().toISOString().slice(0, 10), note: `Fulfilled via Stock Out transaction ${tx?.id ? `TRX-${String(tx.id).padStart(4, '0')}` : ''}.` },
-        ],
-      }
-      userRequests.value[idx] = updated
-      persistRequests()
-      selectedAdminRequest.value = updated
-    }
+    const { data: updated } = await api.post(`/api/requests/${req.id}/fulfill`)
+    selectedAdminRequest.value = updated
     showToast(`Request ${req.id} fulfilled & stock deducted!`)
     pushNotif(`Request ${req.id} completed.`, 'Just now', { page: 'requests', requestId: req.id })
     await loadAllData()
   } catch (err) {
-    adminReqError.value = err.response?.data?.detail || 'Failed to record Stock Out transaction.'
+    adminReqError.value = err.response?.data?.detail || 'Failed to fulfill request.'
     showToast(adminReqError.value, 'error')
   } finally {
     adminReqLoading.value = false
   }
 }
 
-// User Product Request Actions
+// User Product Request Actions (Backend API)
 function openProductDetail(p) {
   selectedProduct.value = p
   requestQty.value = 1
   requestNote.value = ''
   requestError.value = ''
 }
-function submitProductRequest() {
+async function submitProductRequest() {
   requestError.value = ''
   if (!selectedProduct.value) return
   if (selectedProduct.value.stock <= 0) { requestError.value = 'This product is currently out of stock.'; return }
   if (!requestQty.value || requestQty.value < 1) { requestError.value = 'Requested quantity must be at least 1.'; return }
-  if (requestQty.value > selectedProduct.value.stock) {
-    requestError.value = `Quantity cannot exceed available stock (${selectedProduct.value.stock}).`
-    return
+  try {
+    const { data: created } = await api.post('/api/requests/', {
+      product_id: selectedProduct.value.id,
+      quantity: Number(requestQty.value),
+      note: requestNote.value.trim(),
+    })
+    pushNotif(`Request ${created.id} submitted for ${created.product_name}.`, 'Just now', { page: 'requests', requestId: created.id })
+    showToast(`Request ${created.id} submitted successfully!`)
+    selectedProduct.value = null
+    await fetchRequests()
+  } catch (err) {
+    requestError.value = err.response?.data?.detail || 'Failed to submit request.'
+    showToast(requestError.value, 'error')
   }
-  const nextId = `REQ-${1001 + userRequests.value.length}`
-  const newReq = {
-    id: nextId,
-    product_id: selectedProduct.value.id,
-    product_name: selectedProduct.value.name,
-    sku: selectedProduct.value.sku,
-    category: selectedProduct.value.category?.name || '-',
-    quantity: Number(requestQty.value),
-    note: requestNote.value.trim(),
-    date: new Date().toISOString().slice(0, 10),
-    status: 'Pending',
-    user: user.value?.username || 'staff_gudang',
-    history: [{ status: 'Pending', date: new Date().toISOString().slice(0, 10), note: 'Request submitted and waiting for Admin approval.' }],
-  }
-  userRequests.value.unshift(newReq)
-  persistRequests()
-  pushNotif(`Request ${nextId} submitted for ${newReq.product_name}.`, 'Just now', { page: 'requests', requestId: nextId })
-  showToast(`Request ${nextId} submitted successfully!`)
-  selectedProduct.value = null
 }
-function cancelPendingRequest(req) {
+async function cancelPendingRequest(req) {
   if (req.status !== 'Pending') return
   if (!confirm(`Cancel request ${req.id} for "${req.product_name}"?`)) return
-  userRequests.value = userRequests.value.filter((r) => r.id !== req.id)
-  persistRequests()
-  if (selectedRequest.value?.id === req.id) selectedRequest.value = null
-  showToast(`Request ${req.id} cancelled.`)
+  try {
+    await api.delete(`/api/requests/${req.id}`)
+    if (selectedRequest.value?.id === req.id) selectedRequest.value = null
+    showToast(`Request ${req.id} cancelled.`)
+    await fetchRequests()
+  } catch (err) {
+    showToast(err.response?.data?.detail || 'Failed to cancel request.', 'error')
+  }
 }
 
 function handleDocClick(e) {
@@ -851,7 +849,16 @@ onUnmounted(() => {
 <template>
   <div v-if="toast.show" class="toast" :class="toast.type">{{ toast.message }}</div>
 
-  <LoginView v-if="!isAuthenticated" :loading="loginLoading" :error="loginError" @login="handleLogin" />
+  <LoginView
+    v-if="!isAuthenticated"
+    :loading="loginLoading"
+    :error="loginError"
+    :success="loginSuccess"
+    :theme="theme"
+    @login="handleLogin"
+    @register="handleRegister"
+    @toggle-theme="toggleTheme"
+  />
 
   <div v-else class="app-shell">
     <header class="topbar-nav">
@@ -1167,8 +1174,8 @@ onUnmounted(() => {
       <div class="modal-actions">
         <template v-if="selectedAdminRequest.status === 'Pending'">
           <button v-if="!showRejectBox" type="button" class="btn-danger" @click="showRejectBox = true">Reject Request</button>
-          <button v-else type="button" class="btn-danger" @click="confirmRejectAdminRequest(selectedAdminRequest)">Confirm Reject</button>
-          <button type="button" class="btn-primary" @click="approveAdminRequest(selectedAdminRequest)">Approve Request</button>
+          <button v-else type="button" class="btn-danger" :disabled="adminReqLoading" @click="confirmRejectAdminRequest(selectedAdminRequest)">Confirm Reject</button>
+          <button type="button" class="btn-primary" :disabled="adminReqLoading" @click="approveAdminRequest(selectedAdminRequest)">Approve Request</button>
         </template>
         <template v-else-if="selectedAdminRequest.status === 'Approved'">
           <button type="button" class="btn-primary" :disabled="adminReqLoading" @click="fulfillAdminRequest(selectedAdminRequest)">
