@@ -105,3 +105,82 @@ def create_transaction(
         product_sku=product.sku,
         username=current_user.username,
     )
+
+
+@router.put("/{tx_id}", response_model=TransactionResponse)
+def update_transaction(
+    tx_id: int,
+    payload: TransactionCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    tx = db.query(Transaction).filter(Transaction.id == tx_id).first()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaksi tidak ditemukan.")
+
+    # Kembalikan stok dari transaksi lama
+    old_product = db.query(Product).filter(Product.id == tx.product_id).first()
+    if old_product:
+        if tx.type == "IN":
+            old_product.stock = max(0, old_product.stock - tx.quantity)
+        else:
+            old_product.stock += tx.quantity
+
+    # Terapkan stok dari transaksi baru
+    new_product = db.query(Product).filter(Product.id == payload.product_id).first()
+    if not new_product:
+        raise HTTPException(status_code=404, detail="Produk tidak ditemukan.")
+
+    if payload.type == "OUT" and new_product.stock < payload.quantity:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Stok tidak mencukupi. Stok tersedia: {new_product.stock} {new_product.unit}.",
+        )
+
+    if payload.type == "IN":
+        new_product.stock += payload.quantity
+    else:
+        new_product.stock -= payload.quantity
+
+    tx.product_id = payload.product_id
+    tx.type = payload.type
+    tx.quantity = payload.quantity
+    tx.note = payload.note
+
+    db.commit()
+    db.refresh(tx)
+
+    return TransactionResponse(
+        id=tx.id,
+        product_id=tx.product_id,
+        user_id=tx.user_id,
+        type=tx.type,
+        quantity=tx.quantity,
+        note=tx.note,
+        created_at=tx.created_at,
+        product_name=new_product.name,
+        product_sku=new_product.sku,
+        username=current_user.username,
+    )
+
+
+@router.delete("/{tx_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_transaction(
+    tx_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    tx = db.query(Transaction).filter(Transaction.id == tx_id).first()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaksi tidak ditemukan.")
+
+    product = db.query(Product).filter(Product.id == tx.product_id).first()
+    if product:
+        if tx.type == "IN":
+            product.stock = max(0, product.stock - tx.quantity)
+        else:
+            product.stock += tx.quantity
+
+    db.delete(tx)
+    db.commit()
+    return None

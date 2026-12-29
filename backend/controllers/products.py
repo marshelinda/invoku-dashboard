@@ -11,6 +11,31 @@ from schemas.product import ProductCreate, ProductUpdate, ProductResponse
 
 router = APIRouter(prefix="/api/products", tags=["Products"])
 
+LOW_STOCK_THRESHOLD = 50
+
+
+def _generate_next_sku(db: Session, category_id: int) -> str:
+    cat = db.query(Category).filter(Category.id == category_id).first()
+    prefix = (cat.code if cat and cat.code else "PRD").upper()
+
+    existing_skus = (
+        db.query(Product.sku)
+        .filter(Product.sku.like(f"{prefix}-%"))
+        .all()
+    )
+    max_num = 0
+    for (sku,) in existing_skus:
+        parts = sku.split("-")
+        if parts and parts[-1].isdigit():
+            max_num = max(max_num, int(parts[-1]))
+
+    next_sku = f"{prefix}-{max_num + 1:04d}"
+    while db.query(Product).filter(Product.sku == next_sku).first():
+        max_num += 1
+        next_sku = f"{prefix}-{max_num + 1:04d}"
+
+    return next_sku
+
 
 @router.get("/")
 def list_products(
@@ -18,6 +43,7 @@ def list_products(
     limit: int = Query(20, ge=1, le=100),
     search: Optional[str] = None,
     category_id: Optional[int] = None,
+    status: Optional[str] = None,  # 'in_stock' | 'low_stock' | 'out_of_stock' | 'all'
     low_stock_only: bool = False,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
@@ -37,8 +63,12 @@ def list_products(
     if category_id:
         query = query.filter(Product.category_id == category_id)
 
-    if low_stock_only:
-        query = query.filter(Product.stock <= Product.min_stock)
+    if status == "out_of_stock":
+        query = query.filter(Product.stock == 0)
+    elif status == "low_stock" or low_stock_only:
+        query = query.filter(Product.stock > 0, Product.stock < LOW_STOCK_THRESHOLD)
+    elif status == "in_stock":
+        query = query.filter(Product.stock >= LOW_STOCK_THRESHOLD)
 
     total = query.count()
     items = (
@@ -80,13 +110,13 @@ def create_product(
     db: Session = Depends(get_db),
     admin=Depends(require_admin),
 ):
-    if db.query(Product).filter(Product.sku == payload.sku.upper()).first():
-        raise HTTPException(status_code=400, detail="SKU produk sudah digunakan.")
     if not db.query(Category).filter(Category.id == payload.category_id).first():
         raise HTTPException(status_code=404, detail="Kategori tidak ditemukan.")
 
     data = payload.model_dump()
-    data["sku"] = data["sku"].upper()
+    # Selalu generate SKU otomatis yang urut & belum terpakai dari database
+    data["sku"] = _generate_next_sku(db, payload.category_id)
+
     product = Product(**data)
     db.add(product)
     db.commit()
