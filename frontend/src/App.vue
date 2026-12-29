@@ -454,10 +454,22 @@ async function handleRegister(payload) {
   }
 }
 
-function handleSaveProfile(updated) {
-  user.value = { ...user.value, ...updated }
-  localStorage.setItem('invoku_user', JSON.stringify(user.value))
-  showToast('Profile information updated.')
+async function handleSaveProfile(updated) {
+  try {
+    const { data } = await api.put('/api/auth/me', {
+      username: updated.username,
+      email: updated.email,
+    })
+    if (data.access_token) {
+      token.value = data.access_token
+      localStorage.setItem('invoku_token', data.access_token)
+    }
+    user.value = data.user
+    localStorage.setItem('invoku_user', JSON.stringify(data.user))
+    showToast('Profile information updated.')
+  } catch (err) {
+    showToast(err.response?.data?.detail || 'Failed to update profile.', 'error')
+  }
 }
 function confirmLogout() {
   showLogoutConfirm.value = false

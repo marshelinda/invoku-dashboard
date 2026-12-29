@@ -1,6 +1,7 @@
 <script setup>
 import { ref, watch } from 'vue'
 import { X, Eye, EyeOff, LogOut } from 'lucide-vue-next'
+import api from '../services/api'
 
 const props = defineProps({
   show: Boolean,
@@ -13,12 +14,14 @@ const profileForm = ref({ username: '', email: '' })
 const passwordForm = ref({ current: '', next: '', confirm: '' })
 const showPass = ref({ current: false, next: false, confirm: false })
 const passFeedback = ref({ msg: '', type: '' })
+const savingPassword = ref(false)
 
 watch(
   () => props.show,
   (val) => {
     if (val) {
       profileForm.value = { username: props.user?.username || '', email: props.user?.email || '' }
+      passwordForm.value = { current: '', next: '', confirm: '' }
       passFeedback.value = { msg: '', type: '' }
     }
   }
@@ -35,7 +38,7 @@ function saveProfile() {
   })
 }
 
-function savePassword() {
+async function savePassword() {
   passFeedback.value = { msg: '', type: '' }
   if (!passwordForm.value.current || !passwordForm.value.next) {
     passFeedback.value = { msg: 'All password fields are required.', type: 'error' }
@@ -49,9 +52,23 @@ function savePassword() {
     passFeedback.value = { msg: 'New password and confirmation do not match.', type: 'error' }
     return
   }
-  passwordForm.value = { current: '', next: '', confirm: '' }
-  passFeedback.value = { msg: 'Password updated successfully.', type: 'success' }
-  emit('toast', 'Password updated.', 'success')
+
+  savingPassword.value = true
+  try {
+    await api.put('/api/auth/password', {
+      current_password: passwordForm.value.current,
+      new_password: passwordForm.value.next,
+    })
+    passwordForm.value = { current: '', next: '', confirm: '' }
+    passFeedback.value = { msg: 'Password updated successfully.', type: 'success' }
+    emit('toast', 'Password updated successfully.', 'success')
+  } catch (err) {
+    const msg = err.response?.data?.detail || 'Failed to update password.'
+    passFeedback.value = { msg, type: 'error' }
+    emit('toast', msg, 'error')
+  } finally {
+    savingPassword.value = false
+  }
 }
 </script>
 
@@ -112,7 +129,11 @@ function savePassword() {
         <p v-if="passFeedback.msg" :style="{ color: passFeedback.type === 'error' ? 'var(--danger)' : 'var(--accent-primary)', margin: 0, fontSize: '12px' }">
           {{ passFeedback.msg }}
         </p>
-        <div class="modal-actions" style="margin-top:4px"><button type="submit" class="btn-primary">Update Password</button></div>
+        <div class="modal-actions" style="margin-top:4px">
+          <button type="submit" class="btn-primary" :disabled="savingPassword">
+            {{ savingPassword ? 'Updating...' : 'Update Password' }}
+          </button>
+        </div>
       </form>
       <div style="display:flex; justify-content:space-between; align-items:center">
         <span class="text-muted" style="font-size:12px">End current session safely</span>
