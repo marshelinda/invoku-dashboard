@@ -1,1051 +1,716 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import api from './services/api'
 
-// Endpoint backend
-const API_BASE = import.meta.env.DEV
-  ? 'http://127.0.0.1:8000/barang'
-  : '/api/barang'
+// Auth State
+const token = ref(localStorage.getItem('invoku_token') || '')
+const user = ref(JSON.parse(localStorage.getItem('invoku_user') || 'null'))
+const isAuthenticated = computed(() => Boolean(token.value && user.value))
+const isAdmin = computed(() => user.value?.role === 'admin')
 
-// Navigation & UI States
-const activeTab = ref('dashboard') // 'dashboard' | 'inventory' | 'categories' | 'locations'
-const mobileMenuOpen = ref(false)
-const highlightedCategory = ref('')
-const highlightedRack = ref('')
+// Login Form
+const loginForm = ref({ email: '', password: '' })
+const loginLoading = ref(false)
+const loginError = ref('')
 
-// Data & Fetch States
-const barangList = ref([])
-const isLoading = ref(false)
-const errorMessage = ref('')
+// Navigation
+const activeTab = ref('dashboard') // dashboard | products | transactions
 
-// Dashboard Grafik 1 Filter State
-const chart1StatusFilter = ref('all') // 'all' | 'aman' | 'menipis' | 'habis'
-
-// Inventory Filters & Sorting States
-const searchQuery = ref('')
-const selectedCategory = ref('')
-const selectedRack = ref('')
-const selectedStatus = ref('') // '' | 'aman' | 'menipis' | 'habis' | 'kritis'
-const sortOrder = ref('asc') // 'asc' | 'desc'
-
-// Add Form States
-const showAddModal = ref(false)
-const isSubmitting = ref(false)
-const formBarang = ref({
-  nama: '',
-  kategori: '',
-  jumlah_stok: 0,
-  lokasi_gudang: ''
+// Dashboard Data
+const summary = ref({
+  stats: {
+    total_products: 0,
+    total_categories: 0,
+    total_stock: 0,
+    total_asset_value: 0,
+    low_stock_count: 0,
+    total_transactions: 0,
+  },
+  recent_transactions: [],
+  low_stock_items: [],
 })
 
-// Threshold Helper: 0 = Habis, 1-10 = Menipis, >10 = Aman
-const getStatusInfo = (stok) => {
-  if (stok === 0) return { key: 'habis', label: 'Habis', badgeClass: 'badge-habis' }
-  if (stok <= 10) return { key: 'menipis', label: 'Menipis', badgeClass: 'badge-menipis' }
-  return { key: 'aman', label: 'Aman', badgeClass: 'badge-aman' }
+// Categories & Products
+const categories = ref([])
+const products = ref([])
+const productMeta = ref({ total: 0, page: 1, limit: 15, total_pages: 1 })
+const productFilters = ref({ search: '', category_id: '', low_stock_only: false })
+const loadingProducts = ref(false)
+
+// Transactions
+const transactions = ref([])
+const txMeta = ref({ total: 0, page: 1, limit: 15, total_pages: 1 })
+const txFilterType = ref('')
+
+// Modal Product (Admin)
+const showProductModal = ref(false)
+const editingProductId = ref(null)
+const productForm = ref({
+  sku: '',
+  name: '',
+  category_id: '',
+  stock: 0,
+  min_stock: 5,
+  price: 0,
+  unit: 'Unit',
+  location: '',
+})
+
+// Modal Transaction (IN/OUT)
+const showTxModal = ref(false)
+const txForm = ref({
+  product_id: '',
+  type: 'IN',
+  quantity: 1,
+  note: '',
+})
+
+const toast = ref({ show: false, message: '', type: 'success' })
+
+function showToast(message, type = 'success') {
+  toast.value = { show: true, message, type }
+  setTimeout(() => {
+    toast.value.show = false
+  }, 3000)
 }
 
-// Helper Normalisasi Rak: "Rak A1" / "Rak A-02" -> "Rak A", "Rak H1" -> "Rak H"
-const normalizeRack = (rawLokasi) => {
-  if (!rawLokasi) return 'Lainnya'
-  const clean = rawLokasi.trim()
-  const match = clean.match(/^(Rak|Area|Zona)\s*([A-Za-z]+)/i)
-  if (match) {
-    const prefix = match[1].charAt(0).toUpperCase() + match[1].slice(1).toLowerCase()
-    const code = match[2].toUpperCase()
-    return `${prefix} ${code}`
-  }
-  return clean.replace(/[-0-9]+$/, '').trim() || clean
+function formatRupiah(num) {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0,
+  }).format(num || 0)
 }
 
-// 1. GET Data
-const fetchBarang = async () => {
-  isLoading.value = true
-  errorMessage.value = ''
+function formatDate(iso) {
+  if (!iso) return '-'
+  return new Date(iso).toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+// Auth Actions
+async function handleLogin() {
+  loginError.value = ''
+  loginLoading.value = true
   try {
-    const res = await fetch(API_BASE)
-    if (!res.ok) throw new Error(`Gagal memuat data dari server (HTTP ${res.status})`)
-    const data = await res.json()
-    barangList.value = data
+    const { data } = await api.post('/api/auth/login', loginForm.value)
+    token.value = data.access_token
+    user.value = data.user
+    localStorage.setItem('invoku_token', data.access_token)
+    localStorage.setItem('invoku_user', JSON.stringify(data.user))
+    loginForm.value = { email: '', password: '' }
+    await loadAllData()
   } catch (err) {
-    errorMessage.value = err.message || 'Tidak dapat terhubung ke server backend FastAPI.'
+    loginError.value = err.response?.data?.detail || 'Login gagal. Periksa kembali email dan password.'
   } finally {
-    isLoading.value = false
+    loginLoading.value = false
   }
 }
 
-// 2. POST Data
-const handleCreateBarang = async () => {
-  isSubmitting.value = true
+function fillDemo(role) {
+  if (role === 'admin') {
+    loginForm.value = { email: 'admin@invoku.id', password: 'admin123' }
+  } else {
+    loginForm.value = { email: 'staff@invoku.id', password: 'staff123' }
+  }
+}
+
+function handleLogout() {
+  token.value = ''
+  user.value = null
+  localStorage.removeItem('invoku_token')
+  localStorage.removeItem('invoku_user')
+}
+
+// Fetchers
+async function fetchDashboard() {
+  const { data } = await api.get('/api/dashboard/summary')
+  summary.value = data
+}
+
+async function fetchCategories() {
+  const { data } = await api.get('/api/categories/')
+  categories.value = data
+}
+
+async function fetchProducts(page = 1) {
+  loadingProducts.value = true
   try {
-    const payload = {
-      nama: formBarang.value.nama.trim(),
-      kategori: formBarang.value.kategori.trim(),
-      jumlah_stok: Number(formBarang.value.jumlah_stok),
-      lokasi_gudang: formBarang.value.lokasi_gudang.trim()
+    const params = {
+      page,
+      limit: productMeta.value.limit,
+      low_stock_only: productFilters.value.low_stock_only,
     }
-    const res = await fetch(API_BASE, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    })
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}))
-      throw new Error(errJson.detail?.[0]?.msg || 'Validasi gagal saat menyimpan barang.')
+    if (productFilters.value.search.trim()) params.search = productFilters.value.search.trim()
+    if (productFilters.value.category_id) params.category_id = productFilters.value.category_id
+
+    const { data } = await api.get('/api/products/', { params })
+    products.value = data.items
+    productMeta.value = {
+      total: data.total,
+      page: data.page,
+      limit: data.limit,
+      total_pages: data.total_pages,
     }
-    formBarang.value = { nama: '', kategori: '', jumlah_stok: 0, lokasi_gudang: '' }
-    showAddModal.value = false
-    await fetchBarang()
-  } catch (err) {
-    alert(err.message)
   } finally {
-    isSubmitting.value = false
+    loadingProducts.value = false
   }
 }
 
-// 3. DELETE Data
-const handleDeleteBarang = async (id, nama) => {
-  if (!confirm(`Hapus "${nama}" dari inventaris?`)) return
+async function fetchTransactions(page = 1) {
+  const params = { page, limit: txMeta.value.limit }
+  if (txFilterType.value) params.type = txFilterType.value
+
+  const { data } = await api.get('/api/transactions/', { params })
+  transactions.value = data.items
+  txMeta.value = {
+    total: data.total,
+    page: data.page,
+    limit: data.limit,
+    total_pages: data.total_pages,
+  }
+}
+
+async function loadAllData() {
+  await Promise.all([fetchDashboard(), fetchCategories(), fetchProducts(1), fetchTransactions(1)])
+}
+
+// Product CRUD (Admin)
+function openCreateProduct() {
+  editingProductId.value = null
+  productForm.value = {
+    sku: '',
+    name: '',
+    category_id: categories.value[0]?.id || '',
+    stock: 0,
+    min_stock: 5,
+    price: 0,
+    unit: 'Unit',
+    location: '',
+  }
+  showProductModal.value = true
+}
+
+function openEditProduct(p) {
+  editingProductId.value = p.id
+  productForm.value = {
+    sku: p.sku,
+    name: p.name,
+    category_id: p.category_id,
+    stock: p.stock,
+    min_stock: p.min_stock,
+    price: Number(p.price),
+    unit: p.unit,
+    location: p.location || '',
+  }
+  showProductModal.value = true
+}
+
+async function saveProduct() {
   try {
-    const res = await fetch(`${API_BASE}/${id}`, { method: 'DELETE' })
-    if (!res.ok) throw new Error('Gagal menghapus barang.')
-    await fetchBarang()
+    if (editingProductId.value) {
+      await api.put(`/api/products/${editingProductId.value}`, productForm.value)
+      showToast('Produk berhasil diperbarui.')
+    } else {
+      await api.post('/api/products/', productForm.value)
+      showToast('Produk baru berhasil ditambahkan.')
+    }
+    showProductModal.value = false
+    await Promise.all([fetchProducts(productMeta.value.page), fetchDashboard()])
   } catch (err) {
-    alert(err.message)
+    showToast(err.response?.data?.detail || 'Gagal menyimpan produk.', 'error')
   }
 }
 
-// ==========================================
-// COMPUTED: 4 KPI UTAMA
-// ==========================================
-const totalBarang = computed(() => barangList.value.length)
-
-const stokMenipisDanHabis = computed(() => {
-  return barangList.value.filter((item) => item.jumlah_stok <= 10).length
-})
-
-const uniqueCategories = computed(() => {
-  const names = barangList.value.map((item) => item.kategori.trim())
-  return [...new Set(names)].sort((a, b) => a.localeCompare(b, 'id'))
-})
-
-// Daftar semua lokasi detail unik (misal: Rak A1, Rak A2, Area H, dll.)
-const uniqueExactLocations = computed(() => {
-  const locs = barangList.value.map((item) => item.lokasi_gudang.trim())
-  return [...new Set(locs)].sort((a, b) => a.localeCompare(b, 'id'))
-})
-
-// Daftar rak yang sudah diringkas (Rak A, Rak B, Area H, dll)
-const uniqueRackGroups = computed(() => {
-  const racks = barangList.value.map((item) => normalizeRack(item.lokasi_gudang))
-  return [...new Set(racks)].sort((a, b) => a.localeCompare(b, 'id'))
-})
-
-const totalKategori = computed(() => uniqueCategories.value.length)
-
-const totalUnitStok = computed(() => {
-  return barangList.value.reduce((sum, item) => sum + item.jumlah_stok, 0)
-})
-
-// ==========================================
-// COMPUTED: 4 GRAFIK STORYTELLING
-// ==========================================
-
-// Grafik 1 — Semua Kategori + Filter Ambang Batas
-const grafik1KategoriFiltered = computed(() => {
-  const rows = uniqueCategories.value.map((kat) => {
-    const itemsInKat = barangList.value.filter((b) => b.kategori === kat)
-
-    const filteredItems = itemsInKat.filter((b) => {
-      if (chart1StatusFilter.value === 'all') return true
-      return getStatusInfo(b.jumlah_stok).key === chart1StatusFilter.value
-    })
-
-    const count = filteredItems.length
-    const totalUnit = filteredItems.reduce((sum, b) => sum + b.jumlah_stok, 0)
-
-    return {
-      kategori: kat,
-      count,
-      totalUnit,
-      totalAllInKat: itemsInKat.length
-    }
-  })
-
-  const maxCount = rows.reduce((max, r) => (r.count > max ? r.count : max), 1)
-  return rows
-    .map((r) => ({
-      ...r,
-      percentWidth: r.count > 0 ? Math.round((r.count / maxCount) * 100) : 0
-    }))
-    .sort((a, b) => b.count - a.count || a.kategori.localeCompare(b.kategori))
-})
-
-// Grafik 2 — Kondisi Stok per Rak Utama (Rak A, Rak B, Rak H, dll)
-const grafik2LokasiRak = computed(() => {
-  const rows = uniqueRackGroups.value.map((rakGroup) => {
-    const items = barangList.value.filter(
-      (b) => normalizeRack(b.lokasi_gudang) === rakGroup
-    )
-    const aman = items.filter((b) => b.jumlah_stok > 10).length
-    const menipis = items.filter((b) => b.jumlah_stok > 0 && b.jumlah_stok <= 10).length
-    const habis = items.filter((b) => b.jumlah_stok === 0).length
-    return {
-      rak: rakGroup,
-      total: items.length,
-      aman,
-      menipis,
-      habis
-    }
-  })
-
-  const maxTotal = rows.reduce((max, r) => (r.total > max ? r.total : max), 1)
-  return rows.map((r) => ({
-    ...r,
-    amanHeight: Math.round((r.aman / maxTotal) * 100),
-    menipisHeight: Math.round((r.menipis / maxTotal) * 100),
-    habisHeight: Math.round((r.habis / maxTotal) * 100)
-  }))
-})
-
-// Grafik 3 — Matriks Titik Temu: Kategori vs Rak Utama (A, B, C, dll)
-const grafik3MatriksKategoriRak = computed(() => {
-  return uniqueCategories.value.map((kat) => {
-    const cells = uniqueRackGroups.value.map((rakGroup) => {
-      const matched = barangList.value.filter(
-        (b) => b.kategori === kat && normalizeRack(b.lokasi_gudang) === rakGroup
-      )
-      const totalUnit = matched.reduce((sum, b) => sum + b.jumlah_stok, 0)
-      const kritisCount = matched.filter((b) => b.jumlah_stok <= 10).length
-      const habisCount = matched.filter((b) => b.jumlah_stok === 0).length
-
-      let cellLevel = 'empty'
-      if (matched.length > 0) {
-        if (habisCount > 0) cellLevel = 'danger'
-        else if (kritisCount > 0) cellLevel = 'warning'
-        else cellLevel = 'safe'
-      }
-
-      return {
-        rak: rakGroup,
-        itemCount: matched.length,
-        totalUnit,
-        kritisCount,
-        habisCount,
-        cellLevel
-      }
-    })
-    return { kategori: kat, cells }
-  })
-})
-
-// Grafik 4 — Nama Barang Prioritas Restock
-const grafik4PrioritasRestock = computed(() => {
-  return [...barangList.value]
-    .filter((item) => item.jumlah_stok <= 10)
-    .sort((a, b) => a.jumlah_stok - b.jumlah_stok || a.nama.localeCompare(b.nama))
-    .slice(0, 6)
-    .map((item) => ({
-      ...item,
-      status: getStatusInfo(item.jumlah_stok),
-      fillPercent: Math.min(100, Math.round((item.jumlah_stok / 11) * 100))
-    }))
-})
-
-// ==========================================
-// COMPUTED: TAB KATEGORI & TAB LOKASI
-// ==========================================
-const categoryCards = computed(() => {
-  return uniqueCategories.value.map((kat) => {
-    const items = barangList.value.filter((b) => b.kategori === kat)
-    const totalUnit = items.reduce((sum, b) => sum + b.jumlah_stok, 0)
-    const aman = items.filter((b) => b.jumlah_stok > 10).length
-    const menipis = items.filter((b) => b.jumlah_stok > 0 && b.jumlah_stok <= 10).length
-    const habis = items.filter((b) => b.jumlah_stok === 0).length
-    const healthyPct = items.length ? Math.round((aman / items.length) * 100) : 0
-
-    let overallStatus = { label: 'Aman', badgeClass: 'badge-aman' }
-    if (habis > 0) overallStatus = { label: 'Habis', badgeClass: 'badge-habis' }
-    else if (menipis > 0) overallStatus = { label: 'Menipis', badgeClass: 'badge-menipis' }
-
-    return {
-      kategori: kat,
-      itemCount: items.length,
-      totalUnit,
-      aman,
-      menipis,
-      habis,
-      healthyPct,
-      overallStatus
-    }
-  })
-})
-
-const locationCards = computed(() => {
-  return uniqueRackGroups.value.map((rakGroup) => {
-    const items = barangList.value.filter(
-      (b) => normalizeRack(b.lokasi_gudang) === rakGroup
-    )
-    const totalUnit = items.reduce((sum, b) => sum + b.jumlah_stok, 0)
-    const aman = items.filter((b) => b.jumlah_stok > 10).length
-    const menipis = items.filter((b) => b.jumlah_stok > 0 && b.jumlah_stok <= 10).length
-    const habis = items.filter((b) => b.jumlah_stok === 0).length
-    const subLocations = [...new Set(items.map((b) => b.lokasi_gudang.trim()))].sort()
-    const healthyPct = items.length ? Math.round((aman / items.length) * 100) : 0
-
-    let overallStatus = { label: 'Aman', badgeClass: 'badge-aman' }
-    if (habis > 0) overallStatus = { label: 'Habis', badgeClass: 'badge-habis' }
-    else if (menipis > 0) overallStatus = { label: 'Menipis', badgeClass: 'badge-menipis' }
-
-    return {
-      rak: rakGroup,
-      subLocations,
-      itemCount: items.length,
-      totalUnit,
-      aman,
-      menipis,
-      habis,
-      healthyPct,
-      overallStatus
-    }
-  })
-})
-
-// ==========================================
-// COMPUTED: TAB INVENTARIS
-// ==========================================
-const filteredBarang = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  return barangList.value.filter((item) => {
-    const matchText =
-      !q ||
-      item.nama.toLowerCase().includes(q) ||
-      item.kategori.toLowerCase().includes(q)
-
-    const matchKat = !selectedCategory.value || item.kategori === selectedCategory.value
-    const matchRak =
-      !selectedRack.value || normalizeRack(item.lokasi_gudang) === selectedRack.value
-
-    const statusKey = getStatusInfo(item.jumlah_stok).key
-    const matchStatus =
-      !selectedStatus.value ||
-      (selectedStatus.value === 'kritis'
-        ? item.jumlah_stok <= 10
-        : statusKey === selectedStatus.value)
-
-    return matchText && matchKat && matchRak && matchStatus
-  })
-})
-
-const sortedBarang = computed(() => {
-  return [...filteredBarang.value].sort((a, b) => {
-    const cmp = a.nama.localeCompare(b.nama, 'id', { sensitivity: 'base' })
-    return sortOrder.value === 'asc' ? cmp : -cmp
-  })
-})
-
-// ==========================================
-// NAVIGASI & INTERAKSI DRILL-DOWN
-// ==========================================
-const switchTab = (tab) => {
-  activeTab.value = tab
-  mobileMenuOpen.value = false
+async function deleteProduct(p) {
+  if (!confirm(`Hapus produk "${p.name}" (${p.sku})?`)) return
+  try {
+    await api.delete(`/api/products/${p.id}`)
+    showToast('Produk berhasil dihapus.')
+    await Promise.all([fetchProducts(productMeta.value.page), fetchDashboard()])
+  } catch (err) {
+    showToast(err.response?.data?.detail || 'Gagal menghapus produk.', 'error')
+  }
 }
 
-const resetInventoryFilters = () => {
-  searchQuery.value = ''
-  selectedCategory.value = ''
-  selectedRack.value = ''
-  selectedStatus.value = ''
+// Transaction Actions
+function openTxModal(product = null) {
+  txForm.value = {
+    product_id: product?.id || products.value[0]?.id || '',
+    type: 'IN',
+    quantity: 1,
+    note: '',
+  }
+  showTxModal.value = true
 }
 
-// Grafik 1 -> Tab Kategori
-const goToCategoryTab = (kategori) => {
-  highlightedCategory.value = kategori
-  switchTab('categories')
+async function saveTransaction() {
+  try {
+    await api.post('/api/transactions/', txForm.value)
+    showToast('Transaksi stok berhasil dicatat.')
+    showTxModal.value = false
+    await Promise.all([
+      fetchDashboard(),
+      fetchProducts(productMeta.value.page),
+      fetchTransactions(1),
+    ])
+  } catch (err) {
+    showToast(err.response?.data?.detail || 'Gagal mencatat transaksi.', 'error')
+  }
 }
 
-// Grafik 2 -> Tab Lokasi
-const goToLocationTab = (rakGroup) => {
-  highlightedRack.value = rakGroup
-  switchTab('locations')
-}
+const onUnauthorized = () => handleLogout()
 
-// Grafik 3 (Matriks) -> Tab Inventaris filter Kategori + Rak
-const goToInventoryByMatrix = (kategori, rakGroup) => {
-  resetInventoryFilters()
-  selectedCategory.value = kategori
-  selectedRack.value = rakGroup
-  switchTab('inventory')
-}
+onMounted(async () => {
+  window.addEventListener('invoku:unauthorized', onUnauthorized)
+  if (isAuthenticated.value) {
+    await loadAllData()
+  }
+})
 
-// Grafik 4 (Restock) -> Tab Inventaris
-const goToInventoryRestock = (namaBarang = '') => {
-  resetInventoryFilters()
-  selectedStatus.value = 'kritis'
-  if (namaBarang) searchQuery.value = namaBarang
-  switchTab('inventory')
-}
-
-// Kartu Kategori -> Tab Inventaris
-const goToInventoryByCategory = (kategori) => {
-  resetInventoryFilters()
-  selectedCategory.value = kategori
-  switchTab('inventory')
-}
-
-// Kartu Lokasi -> Tab Inventaris
-const goToInventoryByRack = (rakGroup) => {
-  resetInventoryFilters()
-  selectedRack.value = rakGroup
-  switchTab('inventory')
-}
-
-onMounted(() => {
-  fetchBarang()
+onUnmounted(() => {
+  window.removeEventListener('invoku:unauthorized', onUnauthorized)
 })
 </script>
 
 <template>
-  <div class="layout">
-    <!-- Mobile Header -->
-    <header class="mobile-topbar">
-      <div class="brand-inline">
-        <span class="brand-logo">I</span>
-        <strong>INVOKU</strong>
-      </div>
-      <button class="hamburger-btn" @click="mobileMenuOpen = !mobileMenuOpen" aria-label="Buka Menu">
-        {{ mobileMenuOpen ? '✕' : '☰' }}
-      </button>
-    </header>
+  <!-- Toast Notification -->
+  <div
+    v-if="toast.show"
+    class="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-lg text-white text-sm font-medium shadow-lg"
+    :style="{ backgroundColor: toast.type === 'error' ? '#dc2626' : '#059669' }"
+  >
+    {{ toast.message }}
+  </div>
 
+  <!-- LOGIN VIEW -->
+  <div v-if="!isAuthenticated" class="invoku-login-bg">
+    <div class="invoku-login-card">
+      <div class="invoku-brand">
+        <span class="invoku-logo-badge">IV</span>
+        <div>
+          <h1>INVOKU</h1>
+          <p>Smart Inventory. Smarter Technology Management.</p>
+        </div>
+      </div>
+
+      <form @submit.prevent="handleLogin" class="invoku-form">
+        <label>
+          <span>Email</span>
+          <input v-model="loginForm.email" type="email" required placeholder="admin@invoku.id" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input v-model="loginForm.password" type="password" required placeholder="••••••••" />
+        </label>
+
+        <p v-if="loginError" class="invoku-error">{{ loginError }}</p>
+
+        <button type="submit" class="invoku-btn-primary" :disabled="loginLoading">
+          {{ loginLoading ? 'Memproses...' : 'Masuk ke Dashboard' }}
+        </button>
+      </form>
+
+      <div class="invoku-demo-box">
+        <span>Akun Demo:</span>
+        <button type="button" @click="fillDemo('admin')">Admin</button>
+        <button type="button" @click="fillDemo('staff')">Staff</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN DASHBOARD -->
+  <div v-else class="invoku-shell">
     <!-- Sidebar -->
-    <aside class="sidebar" :class="{ open: mobileMenuOpen }">
-      <div>
-        <div class="sidebar-brand">
-          <div class="brand-logo">I</div>
-          <div>
-            <div class="brand-title">INVOKU</div>
-            <div class="brand-sub">Inventory Management</div>
-          </div>
-        </div>
-
-        <div class="menu-section">
-          <nav class="nav-list">
-            <button
-              class="nav-item"
-              :class="{ active: activeTab === 'dashboard' }"
-              @click="switchTab('dashboard')"
-            >
-              <span>▤</span> Dashboard
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activeTab === 'inventory' }"
-              @click="switchTab('inventory')"
-            >
-              <span>◫</span> Inventaris
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activeTab === 'categories' }"
-              @click="switchTab('categories')"
-            >
-              <span>⫼</span> Kategori
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activeTab === 'locations' }"
-              @click="switchTab('locations')"
-            >
-              <span>⌖</span> Lokasi
-            </button>
-          </nav>
+    <aside class="invoku-sidebar">
+      <div class="invoku-brand small">
+        <span class="invoku-logo-badge">IV</span>
+        <div>
+          <h2>INVOKU</h2>
+          <p>Inventory System</p>
         </div>
       </div>
 
-      <!-- Legenda Ambang Batas Stok -->
-      <div class="threshold-box">
-        <div class="threshold-title">Ambang Batas Stok</div>
-        <div class="threshold-row">
-          <span><i class="dot dot-aman"></i> Aman</span>
-          <strong>11+ unit</strong>
+      <nav class="invoku-nav">
+        <button :class="{ active: activeTab === 'dashboard' }" @click="activeTab = 'dashboard'; fetchDashboard()">
+          Dashboard
+        </button>
+        <button :class="{ active: activeTab === 'products' }" @click="activeTab = 'products'; fetchProducts(1)">
+          Data Produk
+        </button>
+        <button :class="{ active: activeTab === 'transactions' }" @click="activeTab = 'transactions'; fetchTransactions(1)">
+          Transaksi Stok
+        </button>
+      </nav>
+
+      <div class="invoku-user-box">
+        <div>
+          <strong>{{ user.username }}</strong>
+          <span class="invoku-role-badge" :class="user.role">{{ user.role.toUpperCase() }}</span>
         </div>
-        <div class="threshold-row">
-          <span><i class="dot dot-menipis"></i> Menipis</span>
-          <strong>1–10 unit</strong>
-        </div>
-        <div class="threshold-row">
-          <span><i class="dot dot-habis"></i> Habis</span>
-          <strong>0 unit</strong>
-        </div>
+        <button class="invoku-btn-logout" @click="handleLogout">Keluar</button>
       </div>
     </aside>
 
-    <!-- Main Content -->
-    <main class="main-content">
-      <div class="topbar">
-        <div class="breadcrumb">
-          Invoku /
-          <strong>
-            {{
-              activeTab === 'dashboard'
-                ? 'Dashboard'
-                : activeTab === 'inventory'
-                ? 'Inventaris'
-                : activeTab === 'categories'
-                ? 'Kategori'
-                : 'Lokasi'
-            }}
-          </strong>
-        </div>
-        <div class="topbar-right">
-          <button class="btn btn-outline btn-sm" @click="fetchBarang" :disabled="isLoading">
-            ↻ Refresh
-          </button>
-          <div class="user-chip">
-            <span class="avatar">A</span>
-            <div class="user-meta">
-              <strong>Administrator</strong>
-              <small>Inventory Manager</small>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Loading / Error -->
-      <div v-if="isLoading" class="state-panel">
-        Memuat data inventaris dari server...
-      </div>
-
-      <div v-else-if="errorMessage" class="state-panel state-error">
-        <p><strong>Gagal Terhubung ke Backend:</strong> {{ errorMessage }}</p>
-        <button class="btn btn-primary" @click="fetchBarang">Coba Lagi</button>
-      </div>
-
-      <!-- ========================================================= -->
-      <!-- TAB 1: DASHBOARD                                          -->
-      <!-- ========================================================= -->
-      <div v-else-if="activeTab === 'dashboard'" class="page-wrap">
-        <div class="page-header">
-          <h1>Dashboard</h1>
-          <p class="page-desc">
-            Ringkasan operasional stok gudang, distribusi kategori dan rak penyimpanan, serta daftar prioritas pengisian ulang..
-          </p>
-        </div>
-
-        <!-- 4 KPI TILES -->
-        <section class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-head">
-              <span>Total Barang</span>
-              <span class="kpi-icon">◫</span>
-            </div>
-            <div class="kpi-num">{{ totalBarang }}</div>
-            <div class="kpi-foot">Total jenis item terdaftar</div>
-          </div>
-
-          <div class="kpi-card kpi-alarm clickable" @click="goToInventoryRestock()">
-            <div class="kpi-head">
-              <span>Stok Menipis &amp; Habis</span>
-              <span class="kpi-icon alarm-icon">!</span>
-            </div>
-            <div class="kpi-num">{{ stokMenipisDanHabis }}</div>
-            <div class="kpi-foot">Barang berstatus menipis atau habis </div>
-          </div>
-
-          <div class="kpi-card">
-            <div class="kpi-head">
-              <span>Total Kategori</span>
-              <span class="kpi-icon">⫼</span>
-            </div>
-            <div class="kpi-num">{{ totalKategori }}</div>
-            <div class="kpi-foot">Jumlah kelompok kategori barang</div>
-          </div>
-
-          <div class="kpi-card">
-            <div class="kpi-head">
-              <span>Total Unit Stok</span>
-              <span class="kpi-icon">▤</span>
-            </div>
-            <div class="kpi-num">{{ totalUnitStok }}</div>
-            <div class="kpi-foot">Akumulasi unit fisik di rak</div>
-          </div>
-        </section>
-
-        <!-- BARIS GRAFIK 1 & 2 -->
-        <section class="charts-row">
-          <!-- GRAFIK 1: SEMUA KATEGORI + FILTER AMBANG BATAS -->
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>Distribusi Stok per Kategori</h2>
-                <p>Pilih baris kategori untuk melihat rincian stok.</p>
-              </div>
-              <select
-                v-model="chart1StatusFilter"
-                class="filter-compact"
-                aria-label="Filter status kategori"
-              >
-                <option value="all">Semua Status</option>
-                <option value="aman">Aman (11+)</option>
-                <option value="menipis">Menipis (1–10)</option>
-                <option value="habis">Habis (0)</option>
-              </select>
-            </div>
-
-            <div class="h-bar-list">
-              <div
-                v-for="row in grafik1KategoriFiltered"
-                :key="row.kategori"
-                class="h-bar-item clickable"
-                @click="goToCategoryTab(row.kategori)"
-              >
-                <div class="h-bar-top">
-                  <strong>{{ row.kategori }}</strong>
-                  <span>
-                    <strong>{{ row.count }} barang</strong>
-                    <small class="muted"> ({{ row.totalUnit }} unit)</small>
-                  </span>
-                </div>
-                <div class="h-bar-track">
-                  <div
-                    class="h-bar-fill"
-                    :class="
-                      chart1StatusFilter === 'habis'
-                        ? 'fill-danger'
-                        : chart1StatusFilter === 'menipis'
-                        ? 'fill-warning'
-                        : chart1StatusFilter === 'aman'
-                        ? 'fill-safe'
-                        : 'fill-primary'
-                    "
-                    :style="{ width: (row.count > 0 ? Math.max(6, row.percentWidth) : 0) + '%' }"
-                  ></div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- GRAFIK 2: KONDISI STOK PER LOKASI RAK -->
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>Status Ketersediaan per Rak</h2>
-                <p>Pilih batang rak untuk meninjau detail penyimpanan pada halaman Lokasi.</p>
-              </div>
-            </div>
-
-            <div class="col-chart-scroll">
-              <div class="col-chart-wrap">
-                <div
-                  v-for="r in grafik2LokasiRak"
-                  :key="r.rak"
-                  class="col-item clickable"
-                  @click="goToLocationTab(r.rak)"
-                >
-                  <span class="col-total">{{ r.total }}</span>
-                  <div class="col-track">
-                    <div
-                      v-if="r.habis > 0"
-                      class="col-seg seg-habis"
-                      :style="{ height: r.habisHeight + '%' }"
-                      :title="`Habis: ${r.habis}`"
-                    ></div>
-                    <div
-                      v-if="r.menipis > 0"
-                      class="col-seg seg-menipis"
-                      :style="{ height: r.menipisHeight + '%' }"
-                      :title="`Menipis: ${r.menipis}`"
-                    ></div>
-                    <div
-                      v-if="r.aman > 0"
-                      class="col-seg seg-aman"
-                      :style="{ height: r.amanHeight + '%' }"
-                      :title="`Aman: ${r.aman}`"
-                    ></div>
-                  </div>
-                  <span class="col-label">{{ r.rak }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="legend-inline">
-              <span><i class="dot dot-aman"></i> Aman</span>
-              <span><i class="dot dot-menipis"></i> Menipis</span>
-              <span><i class="dot dot-habis"></i> Habis</span>
-            </div>
-          </div>
-        </section>
-
-        <!-- BARIS GRAFIK 3 & 4 -->
-        <section class="charts-row">
-          <!-- GRAFIK 3: TITIK TEMU KATEGORI VS LOKASI RAK -->
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>Matriks Kategori & Lokasi Rak</h2>
-                <p>Pilih sel berwarna untuk memfilter daftar barang berdasarkan kategori dan rak terkait.</p>
-              </div>
-            </div>
-
-            <div class="matrix-scroll">
-              <table class="matrix-table">
-                <thead>
-                  <tr>
-                    <th></th>
-                    <th v-for="rak in uniqueRackGroups" :key="rak">
-                      {{ rak.replace('Rak ', '').replace('Area ', '') }}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="row in grafik3MatriksKategoriRak" :key="row.kategori">
-                    <td class="matrix-row-label">{{ row.kategori }}</td>
-                    <td v-for="cell in row.cells" :key="cell.rak">
-                      <button
-                        v-if="cell.itemCount > 0"
-                        class="matrix-cell"
-                        :class="'cell-' + cell.cellLevel"
-                        @click="goToInventoryByMatrix(row.kategori, cell.rak)"
-                        :title="`${row.kategori} di ${cell.rak}: ${cell.itemCount} item (${cell.totalUnit} unit)`"
-                      >
-                        <strong>{{ cell.itemCount }}</strong>
-                        <small>{{ cell.totalUnit }}u</small>
-                      </button>
-                      <span v-else class="matrix-empty">-</span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div class="legend-inline">
-              <span><i class="box-leg cell-safe"></i> Aman</span>
-              <span><i class="box-leg cell-warning"></i> Menipis</span>
-              <span><i class="box-leg cell-danger"></i> Habis</span>
-            </div>
-          </div>
-
-          <!-- GRAFIK 4: NAMA BARANG PRIORITAS RESTOCK -->
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>Prioritas Pengisian Ulang (Restock)</h2>
-                <p>Daftar item dengan sisa stok terendah.</p>
-              </div>
-              <button class="btn-link" @click="goToInventoryRestock()">
-                Lihat Semua →
-              </button>
-            </div>
-
-            <div class="restock-list">
-              <div
-                v-for="(item, idx) in grafik4PrioritasRestock"
-                :key="item.id"
-                class="restock-item clickable"
-                @click="goToInventoryRestock(item.nama)"
-              >
-                <div class="restock-rank">{{ idx + 1 }}</div>
-                <div class="restock-body">
-                  <div class="restock-top">
-                    <strong>{{ item.nama }}</strong>
-                    <span class="badge" :class="item.status.badgeClass">
-                      {{ item.jumlah_stok }} unit • {{ item.status.label }}
-                    </span>
-                  </div>
-                  <div class="restock-meta">
-                    <span>{{ item.kategori }}</span> • <span>{{ item.lokasi_gudang }}</span>
-                  </div>
-                  <div class="h-bar-track sm-track">
-                    <div
-                      class="h-bar-fill"
-                      :class="item.jumlah_stok === 0 ? 'fill-danger' : 'fill-warning'"
-                      :style="{ width: Math.max(6, item.fillPercent) + '%' }"
-                    ></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <!-- ========================================================= -->
-      <!-- TAB 2: INVENTARIS                                         -->
-      <!-- ========================================================= -->
-      <div v-else-if="activeTab === 'inventory'" class="page-wrap">
-        <div class="page-header flex-between">
+    <!-- Content -->
+    <main class="invoku-main">
+      <!-- DASHBOARD TAB -->
+      <section v-if="activeTab === 'dashboard'">
+        <header class="invoku-header">
           <div>
-            <h1>Manajemen Inventaris</h1>
-            <p class="page-desc">Pantau ketersediaan stok, lakukan pencarian dan penyaringan data, serta kelola penambahan maupun penghapusan item gudang.</p>
+            <h1>Ringkasan Inventaris</h1>
+            <p>Pantau stok, nilai aset, dan pergerakan barang secara real-time.</p>
           </div>
-          <button class="btn btn-primary" @click="showAddModal = !showAddModal">
-            {{ showAddModal ? '✕ Tutup Form' : '+ Tambah Barang' }}
-          </button>
+          <button class="invoku-btn-primary" @click="openTxModal()">+ Catat Transaksi</button>
+        </header>
+
+        <div class="invoku-stats-grid">
+          <div class="invoku-stat-card">
+            <span>Total Produk (SKU)</span>
+            <strong>{{ summary.stats.total_products.toLocaleString('id-ID') }}</strong>
+          </div>
+          <div class="invoku-stat-card">
+            <span>Total Kategori</span>
+            <strong>{{ summary.stats.total_categories }}</strong>
+          </div>
+          <div class="invoku-stat-card">
+            <span>Total Unit Stok</span>
+            <strong>{{ summary.stats.total_stock.toLocaleString('id-ID') }}</strong>
+          </div>
+          <div class="invoku-stat-card accent">
+            <span>Total Nilai Aset</span>
+            <strong>{{ formatRupiah(summary.stats.total_asset_value) }}</strong>
+          </div>
+          <div class="invoku-stat-card warn">
+            <span>Stok Menipis / Kritis</span>
+            <strong>{{ summary.stats.low_stock_count }}</strong>
+          </div>
+          <div class="invoku-stat-card">
+            <span>Total Transaksi</span>
+            <strong>{{ summary.stats.total_transactions }}</strong>
+          </div>
         </div>
 
-        <!-- Form Tambah Barang -->
-        <div v-if="showAddModal" class="card form-panel">
-          <h3>Tambah Item Baru</h3>
-          <form @submit.prevent="handleCreateBarang" class="grid-form">
-            <div class="field">
-              <label>Nama Barang *</label>
-              <input
-                v-model="formBarang.nama"
-                type="text"
-                required
-                minlength="2"
-                placeholder="Contoh: Monitor Dell 24"
-              />
-            </div>
-
-            <div class="field">
-              <label>Kategori *</label>
-              <input
-                v-model="formBarang.kategori"
-                list="opsi-kategori"
-                type="text"
-                required
-                minlength="2"
-                placeholder="Pilih atau ketik kategori..."
-              />
-              <datalist id="opsi-kategori">
-                <option v-for="kat in uniqueCategories" :key="kat" :value="kat" />
-              </datalist>
-            </div>
-
-            <div class="field">
-              <label>Jumlah Stok *</label>
-              <input v-model.number="formBarang.jumlah_stok" type="number" required min="0" />
-            </div>
-
-            <div class="field">
-              <label>Lokasi Gudang *</label>
-              <input
-                v-model="formBarang.lokasi_gudang"
-                list="opsi-lokasi"
-                type="text"
-                required
-                minlength="2"
-                placeholder="Pilih atau ketik lokasi rak..."
-              />
-              <datalist id="opsi-lokasi">
-                <option v-for="loc in uniqueExactLocations" :key="loc" :value="loc" />
-              </datalist>
-            </div>
-
-            <div class="form-footer">
-              <button type="submit" class="btn btn-primary" :disabled="isSubmitting">
-                {{ isSubmitting ? 'Menyimpan...' : 'Simpan Barang' }}
-              </button>
-            </div>
-          </form>
-        </div>
-
-        <!-- Toolbar -->
-        <div class="card">
-          <div class="toolbar">
-            <input
-              v-model="searchQuery"
-              type="text"
-              class="input-search"
-              placeholder="Cari nama barang atau kategori..."
-            />
-
-            <select v-model="selectedCategory" class="input-select">
-              <option value="">Semua Kategori</option>
-              <option v-for="kat in uniqueCategories" :key="kat" :value="kat">{{ kat }}</option>
-            </select>
-
-            <select v-model="selectedRack" class="input-select">
-              <option value="">Semua Lokasi</option>
-              <option v-for="rak in uniqueRackGroups" :key="rak" :value="rak">{{ rak }}</option>
-            </select>
-
-            <select v-model="selectedStatus" class="input-select">
-              <option value="">Semua Status</option>
-              <option value="aman">Aman</option>
-              <option value="menipis">Menipis</option>
-              <option value="habis">Habis</option>
-            </select>
-
-            <button
-              class="btn btn-outline"
-              @click="sortOrder = sortOrder === 'asc' ? 'desc' : 'asc'"
-            >
-              Nama: {{ sortOrder === 'asc' ? 'A–Z ↑' : 'Z–A ↓' }}
-            </button>
-
-            <button
-              v-if="searchQuery || selectedCategory || selectedRack || selectedStatus"
-              class="btn btn-ghost"
-              @click="resetInventoryFilters"
-            >
-              Reset Filter
-            </button>
-          </div>
-
-          <div class="table-info">
-            Menampilkan <strong>{{ sortedBarang.length }}</strong> dari {{ totalBarang }} barang
-          </div>
-
-          <div v-if="sortedBarang.length === 0" class="empty-box">
-            <p>Tidak ada barang yang cocok dengan filter saat ini.</p>
-            <button class="btn btn-outline btn-sm" @click="resetInventoryFilters">Tampilkan Semua</button>
-          </div>
-
-          <div v-else class="table-responsive">
-            <table class="data-table">
+        <div class="invoku-two-col">
+          <div class="invoku-panel">
+            <h3>Peringatan Stok Menipis</h3>
+            <table class="invoku-table">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Nama Barang</th>
-                  <th>Kategori</th>
-                  <th>Lokasi Gudang</th>
+                  <th>SKU</th>
+                  <th>Produk</th>
                   <th>Stok</th>
-                  <th>Status</th>
-                  <th>Aksi</th>
+                  <th>Min</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="item in sortedBarang" :key="item.id">
-                  <td class="muted">#{{ String(item.id).padStart(3, '0') }}</td>
-                  <td><strong>{{ item.nama }}</strong></td>
-                  <td>{{ item.kategori }}</td>
-                  <td>{{ item.lokasi_gudang }}</td>
-                  <td>{{ item.jumlah_stok }} unit</td>
+                <tr v-for="item in summary.low_stock_items" :key="item.id">
+                  <td><code>{{ item.sku }}</code></td>
+                  <td>{{ item.name }}</td>
+                  <td class="text-danger"><strong>{{ item.stock }}</strong></td>
+                  <td>{{ item.min_stock }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="invoku-panel">
+            <h3>Transaksi Terbaru</h3>
+            <table class="invoku-table">
+              <thead>
+                <tr>
+                  <th>Tipe</th>
+                  <th>Produk</th>
+                  <th>Qty</th>
+                  <th>Oleh</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="tx in summary.recent_transactions" :key="tx.id">
                   <td>
-                    <span class="badge" :class="getStatusInfo(item.jumlah_stok).badgeClass">
-                      {{ getStatusInfo(item.jumlah_stok).label }}
+                    <span class="invoku-badge" :class="tx.type === 'IN' ? 'in' : 'out'">
+                      {{ tx.type }}
                     </span>
                   </td>
-                  <td>
-                    <button class="btn-act del" @click="handleDeleteBarang(item.id, item.nama)">
-                      Hapus
-                    </button>
-                  </td>
+                  <td>{{ tx.product_name }}</td>
+                  <td><strong>{{ tx.quantity }}</strong></td>
+                  <td>{{ tx.username }}</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </div>
-      </div>
+      </section>
 
-      <!-- ========================================================= -->
-      <!-- TAB 3: KATEGORI                                           -->
-      <!-- ========================================================= -->
-      <div v-else-if="activeTab === 'categories'" class="page-wrap">
-        <div class="page-header">
-          <h1>Kategori Inventaris</h1>
-          <p class="page-desc">
-            Ringkasan distribusi unit dan rasio ketersediaan stok pada setiap kelompok barang. Pilih kartu kategori untuk menyaring daftar item.
-          </p>
+      <!-- PRODUCTS TAB -->
+      <section v-if="activeTab === 'products'">
+        <header class="invoku-header">
+          <div>
+            <h1>Data Produk ({{ productMeta.total.toLocaleString('id-ID') }} item)</h1>
+            <p>Pencarian cepat, filter kategori, dan pengelolaan stok gudang.</p>
+          </div>
+          <button v-if="isAdmin" class="invoku-btn-primary" @click="openCreateProduct">+ Tambah Produk</button>
+        </header>
+
+        <div class="invoku-toolbar">
+          <input
+            v-model="productFilters.search"
+            @keyup.enter="fetchProducts(1)"
+            placeholder="Cari nama produk, SKU, atau lokasi rak..."
+          />
+          <select v-model="productFilters.category_id" @change="fetchProducts(1)">
+            <option value="">Semua Kategori</option>
+            <option v-for="cat in categories" :key="cat.id" :value="cat.id">
+              {{ cat.code }} — {{ cat.name }}
+            </option>
+          </select>
+          <label class="invoku-check">
+            <input type="checkbox" v-model="productFilters.low_stock_only" @change="fetchProducts(1)" />
+            Stok menipis saja
+          </label>
+          <button class="invoku-btn-secondary" @click="fetchProducts(1)">Filter</button>
         </div>
 
-        <div class="overview-grid">
-          <div
-            v-for="cat in categoryCards"
-            :key="cat.kategori"
-            class="card overview-card clickable"
-            :class="{ highlighted: highlightedCategory === cat.kategori }"
-            @click="goToInventoryByCategory(cat.kategori)"
-          >
-            <div class="ov-top">
-              <div>
-                <h3>{{ cat.kategori }}</h3>
-                <small class="muted">{{ cat.itemCount }} jenis barang</small>
-              </div>
-              <span class="badge" :class="cat.overallStatus.badgeClass">
-                {{ cat.overallStatus.label }}
-              </span>
-            </div>
+        <div class="invoku-panel">
+          <p v-if="loadingProducts">Memuat data...</p>
+          <table v-else class="invoku-table">
+            <thead>
+              <tr>
+                <th>SKU</th>
+                <th>Nama Produk</th>
+                <th>Kategori</th>
+                <th>Stok</th>
+                <th>Harga</th>
+                <th>Lokasi</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="p in products" :key="p.id">
+                <td><code>{{ p.sku }}</code></td>
+                <td>{{ p.name }}</td>
+                <td>{{ p.category?.name || '-' }}</td>
+                <td>
+                  <span :class="p.stock <= p.min_stock ? 'text-danger' : 'text-ok'">
+                    <strong>{{ p.stock }}</strong> {{ p.unit }}
+                  </span>
+                </td>
+                <td>{{ formatRupiah(p.price) }}</td>
+                <td>{{ p.location || '-' }}</td>
+                <td class="invoku-actions">
+                  <button @click="openTxModal(p)">IN/OUT</button>
+                  <button v-if="isAdmin" @click="openEditProduct(p)">Edit</button>
+                  <button v-if="isAdmin" class="danger" @click="deleteProduct(p)">Hapus</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
 
-            <div class="ov-metrics">
-              <div>
-                <small class="muted">Total Stok</small>
-                <div class="ov-num">{{ cat.totalUnit }} <small>unit</small></div>
-              </div>
-              <div>
-                <small class="muted">Barang Kritis</small>
-                <div class="ov-num text-danger">{{ cat.menipis + cat.habis }} <small>item</small></div>
-              </div>
-            </div>
-
-            <div class="ov-progress-label">
-              <span>Rasio Stok Aman</span>
-              <strong>{{ cat.healthyPct }}%</strong>
-            </div>
-            <div class="h-bar-track">
-              <div class="h-bar-fill fill-primary" :style="{ width: cat.healthyPct + '%' }"></div>
-            </div>
-
-            <div class="ov-legend">
-              <span><i class="dot dot-aman"></i> Aman {{ cat.aman }}</span>
-              <span><i class="dot dot-menipis"></i> Menipis {{ cat.menipis }}</span>
-              <span><i class="dot dot-habis"></i> Habis {{ cat.habis }}</span>
+          <div class="invoku-pagination">
+            <span>Halaman {{ productMeta.page }} dari {{ productMeta.total_pages }}</span>
+            <div>
+              <button :disabled="productMeta.page <= 1" @click="fetchProducts(productMeta.page - 1)">Sebelumnya</button>
+              <button :disabled="productMeta.page >= productMeta.total_pages" @click="fetchProducts(productMeta.page + 1)">Berikutnya</button>
             </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      <!-- ========================================================= -->
-      <!-- TAB 4: LOKASI                                             -->
-      <!-- ========================================================= -->
-      <div v-else-if="activeTab === 'locations'" class="page-wrap">
-        <div class="page-header">
-          <h1>Lokasi Gudang</h1>
-          <p class="page-desc">
-            Pemetaan kapasitas penyimpanan dan status ketersediaan stok pada setiap rak utama. Pilih kartu lokasi untuk menyaring daftar item yang tersimpan.
-          </p>
+      <!-- TRANSACTIONS TAB -->
+      <section v-if="activeTab === 'transactions'">
+        <header class="invoku-header">
+          <div>
+            <h1>Riwayat Transaksi ({{ txMeta.total }})</h1>
+            <p>Log pergerakan barang masuk (IN) dan barang keluar (OUT).</p>
+          </div>
+          <button class="invoku-btn-primary" @click="openTxModal()">+ Catat Transaksi</button>
+        </header>
+
+        <div class="invoku-toolbar">
+          <select v-model="txFilterType" @change="fetchTransactions(1)">
+            <option value="">Semua Tipe</option>
+            <option value="IN">Barang Masuk (IN)</option>
+            <option value="OUT">Barang Keluar (OUT)</option>
+          </select>
         </div>
 
-        <div class="overview-grid">
-          <div
-            v-for="loc in locationCards"
-            :key="loc.rak"
-            class="card overview-card clickable"
-            :class="{ highlighted: highlightedRack === loc.rak }"
-            @click="goToInventoryByRack(loc.rak)"
-          >
-            <div class="ov-top">
-              <div>
-                <h3>{{ loc.rak }}</h3>
-                <small class="muted">
-                  {{ loc.itemCount }} barang ({{ loc.subLocations.join(', ') }})
-                </small>
-              </div>
-              <span class="badge" :class="loc.overallStatus.badgeClass">
-                {{ loc.overallStatus.label }}
-              </span>
-            </div>
+        <div class="invoku-panel">
+          <table class="invoku-table">
+            <thead>
+              <tr>
+                <th>Waktu</th>
+                <th>Tipe</th>
+                <th>SKU</th>
+                <th>Produk</th>
+                <th>Qty</th>
+                <th>Catatan</th>
+                <th>Petugas</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="tx in transactions" :key="tx.id">
+                <td>{{ formatDate(tx.created_at) }}</td>
+                <td>
+                  <span class="invoku-badge" :class="tx.type === 'IN' ? 'in' : 'out'">
+                    {{ tx.type }}
+                  </span>
+                </td>
+                <td><code>{{ tx.product_sku }}</code></td>
+                <td>{{ tx.product_name }}</td>
+                <td><strong>{{ tx.quantity }}</strong></td>
+                <td>{{ tx.note || '-' }}</td>
+                <td>{{ tx.username }}</td>
+              </tr>
+            </tbody>
+          </table>
 
-            <div class="ov-metrics">
-              <div>
-                <small class="muted">Total Unit</small>
-                <div class="ov-num">{{ loc.totalUnit }} <small>unit</small></div>
-              </div>
-              <div>
-                <small class="muted">Perlu Restock</small>
-                <div class="ov-num text-danger">{{ loc.menipis + loc.habis }} <small>item</small></div>
-              </div>
-            </div>
-
-            <div class="ov-progress-label">
-              <span>Rasio Stok Aman</span>
-              <strong>{{ loc.healthyPct }}%</strong>
-            </div>
-            <div class="h-bar-track">
-              <div class="h-bar-fill fill-safe" :style="{ width: loc.healthyPct + '%' }"></div>
-            </div>
-
-            <div class="ov-legend">
-              <span><i class="dot dot-aman"></i> Aman {{ loc.aman }}</span>
-              <span><i class="dot dot-menipis"></i> Menipis {{ loc.menipis }}</span>
-              <span><i class="dot dot-habis"></i> Habis {{ loc.habis }}</span>
+          <div class="invoku-pagination">
+            <span>Halaman {{ txMeta.page }} dari {{ txMeta.total_pages }}</span>
+            <div>
+              <button :disabled="txMeta.page <= 1" @click="fetchTransactions(txMeta.page - 1)">Sebelumnya</button>
+              <button :disabled="txMeta.page >= txMeta.total_pages" @click="fetchTransactions(txMeta.page + 1)">Berikutnya</button>
             </div>
           </div>
         </div>
-      </div>
+      </section>
     </main>
   </div>
+
+  <!-- MODAL PRODUK (ADMIN) -->
+  <div v-if="showProductModal" class="invoku-modal-overlay" @click.self="showProductModal = false">
+    <div class="invoku-modal">
+      <h3>{{ editingProductId ? 'Edit Produk' : 'Tambah Produk Baru' }}</h3>
+      <form @submit.prevent="saveProduct" class="invoku-form">
+        <div class="invoku-form-row">
+          <label><span>SKU</span><input v-model="productForm.sku" required /></label>
+          <label>
+            <span>Kategori</span>
+            <select v-model="productForm.category_id" required>
+              <option v-for="cat in categories" :key="cat.id" :value="cat.id">{{ cat.name }}</option>
+            </select>
+          </label>
+        </div>
+        <label><span>Nama Produk</span><input v-model="productForm.name" required /></label>
+        <div class="invoku-form-row">
+          <label><span>Stok</span><input v-model.number="productForm.stock" type="number" min="0" required /></label>
+          <label><span>Min Stok</span><input v-model.number="productForm.min_stock" type="number" min="0" required /></label>
+        </div>
+        <div class="invoku-form-row">
+          <label><span>Harga (Rp)</span><input v-model.number="productForm.price" type="number" min="1" required /></label>
+          <label><span>Satuan</span><input v-model="productForm.unit" required /></label>
+        </div>
+        <label><span>Lokasi Rak</span><input v-model="productForm.location" placeholder="Contoh: Rak A1-02" /></label>
+
+        <div class="invoku-modal-actions">
+          <button type="button" class="invoku-btn-secondary" @click="showProductModal = false">Batal</button>
+          <button type="submit" class="invoku-btn-primary">Simpan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL TRANSAKSI -->
+  <div v-if="showTxModal" class="invoku-modal-overlay" @click.self="showTxModal = false">
+    <div class="invoku-modal">
+      <h3>Catat Transaksi Stok</h3>
+      <form @submit.prevent="saveTransaction" class="invoku-form">
+        <label>
+          <span>Produk</span>
+          <select v-model.number="txForm.product_id" required>
+            <option v-for="p in products" :key="p.id" :value="p.id">
+              {{ p.sku }} — {{ p.name }} (Stok: {{ p.stock }})
+            </option>
+          </select>
+        </label>
+        <div class="invoku-form-row">
+          <label>
+            <span>Tipe</span>
+            <select v-model="txForm.type" required>
+              <option value="IN">Barang Masuk (IN)</option>
+              <option value="OUT">Barang Keluar (OUT)</option>
+            </select>
+          </label>
+          <label>
+            <span>Jumlah (Qty)</span>
+            <input v-model.number="txForm.quantity" type="number" min="1" required />
+          </label>
+        </div>
+        <label><span>Catatan</span><input v-model="txForm.note" placeholder="Contoh: Restock supplier / permintaan divisi" /></label>
+
+        <div class="invoku-modal-actions">
+          <button type="button" class="invoku-btn-secondary" @click="showTxModal = false">Batal</button>
+          <button type="submit" class="invoku-btn-primary">Simpan Transaksi</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </template>
+
+<style scoped>
+* { box-sizing: border-box; }
+.invoku-login-bg { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f172a; padding: 24px; font-family: system-ui, -apple-system, sans-serif; }
+.invoku-login-card { width: 100%; max-width: 420px; background: #fff; border-radius: 16px; padding: 32px; box-shadow: 0 20px 40px rgba(0,0,0,0.3); }
+.invoku-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 24px; }
+.invoku-brand h1, .invoku-brand h2 { margin: 0; font-size: 22px; color: #0f172a; }
+.invoku-brand p { margin: 2px 0 0; font-size: 12px; color: #64748b; }
+.invoku-logo-badge { width: 42px; height: 42px; border-radius: 10px; background: linear-gradient(135deg, #2563eb, #0ea5e9); color: #fff; font-weight: 800; display: grid; place-items: center; }
+.invoku-shell { display: flex; min-height: 100vh; background: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; color: #0f172a; }
+.invoku-sidebar { width: 250px; background: #0f172a; color: #fff; display: flex; flex-direction: column; padding: 24px 18px; }
+.invoku-sidebar .invoku-brand h2 { color: #fff; font-size: 18px; }
+.invoku-sidebar .invoku-brand p { color: #94a3b8; }
+.invoku-nav { display: flex; flex-direction: column; gap: 8px; flex: 1; margin-top: 12px; }
+.invoku-nav button { text-align: left; background: transparent; border: none; color: #cbd5e1; padding: 10px 14px; border-radius: 8px; cursor: pointer; font-weight: 500; }
+.invoku-nav button.active, .invoku-nav button:hover { background: #1e293b; color: #fff; }
+.invoku-user-box { border-top: 1px solid #1e293b; padding-top: 16px; display: flex; justify-content: space-between; align-items: center; }
+.invoku-role-badge { display: inline-block; margin-left: 6px; font-size: 10px; padding: 2px 6px; border-radius: 99px; background: #334155; }
+.invoku-role-badge.admin { background: #2563eb; }
+.invoku-btn-logout { background: transparent; border: 1px solid #475569; color: #e2e8f0; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+.invoku-main { flex: 1; padding: 28px; overflow-x: auto; }
+.invoku-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.invoku-header h1 { margin: 0; font-size: 24px; }
+.invoku-header p { margin: 4px 0 0; color: #64748b; font-size: 14px; }
+.invoku-stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 20px; }
+.invoku-stat-card { background: #fff; border-radius: 12px; padding: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+.invoku-stat-card span { display: block; font-size: 12px; color: #64748b; margin-bottom: 6px; }
+.invoku-stat-card strong { font-size: 20px; }
+.invoku-stat-card.accent strong { color: #2563eb; }
+.invoku-stat-card.warn strong { color: #dc2626; }
+.invoku-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.invoku-panel { background: #fff; border-radius: 12px; padding: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+.invoku-panel h3 { margin: 0 0 12px; font-size: 16px; }
+.invoku-toolbar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; align-items: center; }
+.invoku-toolbar input, .invoku-toolbar select { padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+.invoku-toolbar input { min-width: 260px; }
+.invoku-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #334155; }
+.invoku-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.invoku-table th, .invoku-table td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e2e8f0; }
+.invoku-table th { color: #64748b; font-weight: 600; }
+.text-danger { color: #dc2626; }
+.text-ok { color: #059669; }
+.invoku-badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px; }
+.invoku-badge.in { background: #dcfce7; color: #166534; }
+.invoku-badge.out { background: #fee2e2; color: #991b1b; }
+.invoku-actions button { margin-right: 6px; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; font-size: 12px; }
+.invoku-actions button.danger { color: #dc2626; border-color: #fecaca; }
+.invoku-pagination { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; font-size: 13px; color: #64748b; }
+.invoku-pagination button { margin-left: 6px; padding: 6px 12px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; }
+.invoku-pagination button:disabled { opacity: 0.4; cursor: not-allowed; }
+.invoku-form { display: flex; flex-direction: column; gap: 12px; }
+.invoku-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #334155; }
+.invoku-form input, .invoku-form select { padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; }
+.invoku-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.invoku-btn-primary { background: #2563eb; color: #fff; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+.invoku-btn-secondary { background: #e2e8f0; color: #0f172a; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+.invoku-error { color: #dc2626; font-size: 13px; margin: 0; }
+.invoku-demo-box { margin-top: 16px; display: flex; gap: 8px; align-items: center; font-size: 12px; color: #64748b; }
+.invoku-demo-box button { padding: 4px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; cursor: pointer; }
+.invoku-modal-overlay { position: fixed; inset: 0; background: rgba(15,23,42,0.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 40; }
+.invoku-modal { width: 100%; max-width: 480px; background: #fff; border-radius: 14px; padding: 24px; }
+.invoku-modal h3 { margin: 0 0 16px; }
+.invoku-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+</style>
